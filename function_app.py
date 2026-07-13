@@ -1,104 +1,121 @@
 import azure.functions as func
 import logging
 import json
+import hashlib
 from datetime import datetime
 
 app = func.FunctionApp()
 
+# Diccionario de tiempos mínimos (récords)
 TIEMPOS_MINIMOS = {
     1: 12.5,
     2: 24.0,
     3: 45.2
 }
 
+# Llave secreta del servidor (En producción, esto iría en variables de entorno ocultas)
+SECRET_KEY = "mi_llave_secreta"
+
 @app.route(route="anticheat", auth_level=func.AuthLevel.ANONYMOUS)
 def validador_partidas(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Iniciando inspección de telemetría de partida...')
+    logging.info('Inspeccionando telemetría con Risk Score y Checksum...')
 
-    # Protección adicional (payloads)
     try:
         req_body = req.get_json()
     except ValueError:
-        logging.error("Payload rechazado: JSON inválido.")
         return func.HttpResponse(
-            json.dumps({"error": "El cuerpo de la petición debe ser un JSON válido."}),
+            json.dumps({"error": "JSON inválido."}),
             mimetype="application/json",
             status_code=400
         )
 
-    # Extracción y validación
+    # 1. EXTRACCIÓN
     jugador = req_body.get('jugador')
     nivel = req_body.get('nivel')
     tiempo_segundos = req_body.get('tiempo_segundos')
-    teclas_pulsadas = req_body.get('teclas_pulsadas', 0) # Por defecto 0 si no se envía
+    teclas_pulsadas = req_body.get('teclas_pulsadas', 0)
+    hash_cliente = req_body.get('hash_seguridad') # Nuevo campo obligatorio
 
-    # Verificar que no falten los campos obligatorios
-    if not all([jugador, nivel, tiempo_segundos]):
+    if not all([jugador, nivel, tiempo_segundos, hash_cliente]):
          return func.HttpResponse(
-            json.dumps({"error": "Faltan datos requeridos (jugador, nivel, tiempo_segundos)."}),
+            json.dumps({"error": "Faltan datos. El hash_seguridad es obligatorio."}),
             mimetype="application/json",
             status_code=400
         )
 
-    # Evitar tipo de datos incorrectos
     try:
         nivel = int(nivel)
         tiempo_segundos = float(tiempo_segundos)
         teclas_pulsadas = int(teclas_pulsadas)
     except ValueError:
          return func.HttpResponse(
-            json.dumps({"error": "Tipos de datos incorrectos. Nivel/Teclas deben ser enteros, Tiempo debe ser numérico."}),
+            json.dumps({"error": "Tipos de datos incorrectos."}),
             mimetype="application/json",
             status_code=400
         )
 
-    # Anti-cheat
-    flags_sospecha = []
+    risk_score = 0
+    alertas = []
 
-    # Validación de Speedhack o Teleport
-    tiempo_minimo_permitido = TIEMPOS_MINIMOS.get(nivel, 10.0) # 10s por defecto si el nivel no está en el diccionario
-    if tiempo_segundos < tiempo_minimo_permitido:
-        flags_sospecha.append(f"Speedhack detectado: {tiempo_segundos}s es menor al récord humano de {tiempo_minimo_permitido}s.")
+    # 2. SELLO DE INTEGRIDAD (CHECKSUM)
+    # El servidor une los datos y la llave secreta para crear su propia firma
+    string_a_hashear = f"{jugador}{nivel}{tiempo_segundos}{SECRET_KEY}"
+    hash_servidor = hashlib.sha256(string_a_hashear.encode()).hexdigest()
 
-    #Validación de Macros (Actions Per Second)
+    if hash_cliente != hash_servidor:
+        risk_score += 100
+        alertas.append(f"Firma alterada. Posible inyección de datos. (Debug Hash esperado: {hash_servidor})")
+
+    # 3. EVALUACIÓN DE SPEEDHACK
+    tiempo_minimo = TIEMPOS_MINIMOS.get(nivel, 10.0)
+    if tiempo_segundos < tiempo_minimo:
+        diferencia = tiempo_minimo - tiempo_segundos
+        # Mientras más irreal sea el tiempo, más puntos de riesgo suma
+        risk_score += 40 + int(diferencia * 2) 
+        alertas.append(f"Speedhack detectado. {tiempo_segundos}s es imposible.")
+
+    # 4. EVALUACIÓN DE MACROS (APS)
     if tiempo_segundos > 0:
-        teclas_por_segundo = teclas_pulsadas / tiempo_segundos
-        if teclas_por_segundo > 18: # Más de 18 inputs por segundo suele ser inhumano
-            flags_sospecha.append(f"Uso de Macro detectado: {teclas_por_segundo:.2f} pulsaciones por segundo.")
-        elif teclas_por_segundo == 0:
-            flags_sospecha.append("Partida bot: Completó el nivel sin pulsar teclas.")
+        aps = teclas_pulsadas / tiempo_segundos
+        if aps > 18:
+            risk_score += 30
+            alertas.append(f"Uso de Macro. Demasiadas pulsaciones ({aps:.1f}/s).")
+        elif aps == 0:
+            risk_score += 50
+            alertas.append("Comportamiento Bot (0 teclas pulsadas).")
 
-    es_sospechoso = len(flags_sospecha) > 0
+    # 5. RESOLUCIÓN LÓGICA DE ESTADO
+    estado_final = "aprobado"
+    status_http = 200
 
-    # Documentación para base de datos (NoSQL)
+    if risk_score >= 100:
+        estado_final = "baneado"
+        status_http = 202
+    elif risk_score >= 40:
+        estado_final = "en_revision"
+        status_http = 202
+
+    # 6. DOCUMENTO FINAL PARA BASE DE DATOS
     documento_bd = {
         "metadata": {
             "jugador": jugador,
             "nivel": nivel,
-            "timestamp_ingreso": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "integridad_verificada": hash_cliente == hash_servidor
         },
         "estadisticas": {
             "tiempo_segundos": tiempo_segundos,
-            "teclas_pulsadas": teclas_pulsadas,
-            "aps": round(teclas_pulsadas / tiempo_segundos, 2) if tiempo_segundos > 0 else 0
+            "teclas_pulsadas": teclas_pulsadas
         },
         "seguridad": {
-            "estado_limpio": not es_sospechoso,
-            "alertas": flags_sospecha
+            "risk_score": risk_score,
+            "estado_cuenta": estado_final,
+            "alertas": alertas
         }
     }
 
-    # Logs
-    if es_sospechoso:
-        logging.warning(f"Jugador {jugador} marcado. Alertas: {flags_sospecha}")
-        status = 202 # Accepted (pero requiere revisión)
-    else:
-        logging.info(f"Partida de {jugador} validada y lista para la Base de Datos.")
-        status = 200 # OK
-
-    # Retornamos el JSON con los headers correspondientes
     return func.HttpResponse(
         json.dumps(documento_bd),
         mimetype="application/json",
-        status_code=status
+        status_code=status_http
     )
